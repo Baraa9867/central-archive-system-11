@@ -1,5 +1,5 @@
 import { downloadDriveFile } from './lib/googleDrive';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Building2,
   FileText,
@@ -981,6 +981,7 @@ export function App() {
             assignments={assignments}
             onAssignUser={handleAssignUser}
             onToggleAssignment={handleToggleAssignment}
+            currentUserId={authUserId}
           />
         )}
 
