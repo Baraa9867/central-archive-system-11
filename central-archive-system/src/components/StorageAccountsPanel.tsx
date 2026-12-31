@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { HardDrive, Plus, ShieldCheck, Layers, KeyRound } from 'lucide-react';
 import { StorageAccount, StorageRoleType } from '../types/archive';
 import { formatBytes } from '../lib/crypto';
@@ -7,10 +7,12 @@ import { clearGoogleDriveToken, getGoogleClientId, requestGoogleDriveToken } fro
 interface StorageAccountsPanelProps {
   companyId: string;
   companyName: string;
-  accounts: StorageAccount[];
+  accounts?: StorageAccount[];
   onAddAccount: (account: Omit<StorageAccount, 'id'>) => void;
   onNotify: (msg: string) => void;
 }
+
+const DRIVE_SESSION_KEY = 'central_archive_drive_connected';
 
 export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
   companyId,
@@ -19,6 +21,8 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
   onAddAccount,
   onNotify,
 }) => {
+  const safeAccounts = Array.isArray(accounts) ? accounts : [];
+
   const [email, setEmail] = useState('');
   const [label, setLabel] = useState('');
   const [roleType, setRoleType] = useState<StorageRoleType>('expansion');
@@ -29,13 +33,39 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
 
   const clientIdConfigured = Boolean(getGoogleClientId());
 
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(DRIVE_SESSION_KEY);
+      if (saved === 'true' && clientIdConfigured) {
+        setDriveConnected(true);
+      }
+    } catch {
+      // تجاهل قيود التخزين في المتصفح
+    }
+  }, [clientIdConfigured]);
+
+  const setPersistedConnection = (connected: boolean) => {
+    setDriveConnected(connected);
+    try {
+      if (connected) {
+        window.sessionStorage.setItem(DRIVE_SESSION_KEY, 'true');
+      } else {
+        window.sessionStorage.removeItem(DRIVE_SESSION_KEY);
+      }
+    } catch {
+      // تجاهل قيود التخزين في المتصفح
+    }
+  };
+
   const handleConnectDrive = async () => {
     setConnectingDrive(true);
     try {
-      await requestGoogleDriveToken(accounts.find((a) => a.role_type === 'primary')?.owner_email);
-      setDriveConnected(true);
+      const primaryEmail = safeAccounts.find((a) => a.role_type === 'primary')?.owner_email;
+      await requestGoogleDriveToken(primaryEmail);
+      setPersistedConnection(true);
       onNotify('تم ربط جلسة Google Drive بنجاح.');
     } catch (err) {
+      setPersistedConnection(false);
       onNotify(err instanceof Error ? err.message : 'تعذر الربط مع Google Drive.');
     } finally {
       setConnectingDrive(false);
@@ -44,7 +74,7 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
 
   const handleDisconnectDrive = () => {
     clearGoogleDriveToken();
-    setDriveConnected(false);
+    setPersistedConnection(false);
     onNotify('تم فصل جلسة Google Drive المحلية.');
   };
 
@@ -52,10 +82,19 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
     e.preventDefault();
     if (!email.trim() || !label.trim()) return;
 
+    if (!companyId) {
+      onNotify('تعذر إضافة الحساب: معرّف الشركة غير محدد.');
+      return;
+    }
+
+    const priorities = safeAccounts
+      .map((a) => Number(a.priority_order))
+      .filter((n) => Number.isFinite(n));
+
     const nextPriority =
       roleType === 'primary'
         ? 1
-        : Math.max(1, ...accounts.map((a) => a.priority_order)) + 1;
+        : (priorities.length > 0 ? Math.max(1, ...priorities) : 1) + 1;
 
     onAddAccount({
       company_id: companyId,
@@ -74,6 +113,7 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
 
     setEmail('');
     setLabel('');
+    onNotify('تمت إضافة حساب التخزين بنجاح.');
   };
 
   return (
@@ -89,7 +129,7 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {clientIdConfigured
               ? 'معرّف Google OAuth مضبوط؛ يمكنك تفويض الرفع المباشر إلى مجلدات الأرشيف.'
-              : 'أضف VITE_GOOGLE_CLIENT_ID في ملف .env لتفعيل الربط المباشر مع Google Drive.'}
+              : 'أضف VITE_GOOGLE_CLIENT_ID في متغيرات Netlify/البيئة لتفعيل الربط المباشر مع Google Drive.'}
           </p>
         </div>
 
@@ -122,7 +162,7 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
         <div className="flex items-start justify-between gap-4 mb-4">
           <div>
             <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
-              إدارة الجيميل الأساسي وحسابات التوسعة — {companyName}
+              إدارة الجيميل الأساسي وحسابات التوسعة — {companyName || 'الشركة'}
             </h2>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
               يُستخدم حساب Google Drive الأساسي لجميع الشركات افتراضياً، وتُفعّل حسابات التوسعة تلقائياً فقط عند وصول الحساب الأساسي لحد الامتلاء.
@@ -188,59 +228,65 @@ export const StorageAccountsPanel: React.FC<StorageAccountsPanelProps> = ({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {accounts.map((acc) => {
-          const pct =
-            acc.quota_total_bytes > 0
-              ? Math.min(100, Math.round((acc.quota_used_bytes / acc.quota_total_bytes) * 100))
-              : 0;
-          return (
-            <div
-              key={acc.id}
-              className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <HardDrive className="w-5 h-5 text-brand-700 dark:text-brand-400" />
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                      {acc.account_label}
-                    </h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {acc.owner_email || 'حساب غير محدد'}
-                    </p>
+      {safeAccounts.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 text-center text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+          لا توجد حسابات تخزين مضافة بعد لهذه الشركة. يمكنك إضافة حساب أساسي أو توسعة من النموذج بالأعلى.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {safeAccounts.map((acc) => {
+            const totalBytes = Number(acc.quota_total_bytes) || 0;
+            const usedBytes = Number(acc.quota_used_bytes) || 0;
+            const pct = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
+
+            return (
+              <div
+                key={acc.id}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <HardDrive className="w-5 h-5 text-brand-700 dark:text-brand-400" />
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                        {acc.account_label || 'حساب بدون تسمية'}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {acc.owner_email || 'حساب غير محدد'}
+                      </p>
+                    </div>
                   </div>
+
+                  <span
+                    className={`inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg ${
+                      acc.role_type === 'primary'
+                        ? 'bg-brand-100 text-brand-800 dark:bg-brand-900/40 dark:text-brand-200'
+                        : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {acc.role_type === 'primary' ? 'أساسي' : `توسعة #${acc.priority_order}`}
+                  </span>
                 </div>
 
-                <span
-                  className={`inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg ${
-                    acc.role_type === 'primary'
-                      ? 'bg-brand-100 text-brand-800 dark:bg-brand-900/40 dark:text-brand-200'
-                      : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                  }`}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  {acc.role_type === 'primary' ? 'أساسي' : `توسعة #${acc.priority_order}`}
-                </span>
-              </div>
+                <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
+                  <span>
+                    المستخدم: {formatBytes(usedBytes)} / {formatBytes(totalBytes)}
+                  </span>
+                  <span>العتبة: {acc.fill_threshold_pct ?? thresholdPct}%</span>
+                </div>
 
-              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-                <span>
-                  المستخدم: {formatBytes(acc.quota_used_bytes)} / {formatBytes(acc.quota_total_bytes)}
-                </span>
-                <span>العتبة: {acc.fill_threshold_pct}%</span>
+                <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-brand-600 transition-all duration-300"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
               </div>
-
-              <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="h-full bg-brand-600 transition-all duration-300"
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

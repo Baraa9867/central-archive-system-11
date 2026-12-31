@@ -25,33 +25,47 @@ declare global {
 
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 type CachedDriveToken = { accessToken: string; expiresAt: number };
-// A separate token per Google account prevents a second company/account from
-// accidentally reusing the first account's access token in the same browser tab.
 const cachedDriveTokens = new Map<string, CachedDriveToken>();
 let gsiScriptPromise: Promise<void> | null = null;
 
 function loadGoogleIdentityScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Google Identity يعمل داخل المتصفح فقط.'));
+  }
   if (window.google?.accounts?.oauth2) {
     return Promise.resolve();
   }
   if (gsiScriptPromise) return gsiScriptPromise;
 
   gsiScriptPromise = new Promise((resolve, reject) => {
-    const existing = document.getElementById('google-gsi-script');
+    const existing = document.getElementById('google-gsi-script') as HTMLScriptElement | null;
     if (existing) {
-      existing.addEventListener('load', () => resolve());
-      existing.addEventListener('error', () =>
-        reject(new Error('تعذر تحميل مكتبة Google Identity.'))
+      if (window.google?.accounts?.oauth2) {
+        resolve();
+        return;
+      }
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          gsiScriptPromise = null;
+          reject(new Error('تعذر تحميل مكتبة Google Identity.'));
+        },
+        { once: true }
       );
       return;
     }
+
     const script = document.createElement('script');
     script.id = 'google-gsi-script';
     script.src = 'https://accounts.google.com/gsi/client';
     script.async = true;
     script.defer = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error('تعذر تحميل مكتبة Google Identity.'));
+    script.onerror = () => {
+      gsiScriptPromise = null;
+      reject(new Error('تعذر تحميل مكتبة Google Identity.'));
+    };
     document.head.appendChild(script);
   });
 
@@ -68,8 +82,14 @@ function tokenCacheKey(loginHint?: string | null): string {
   return (loginHint || '').trim().toLowerCase() || '__default_google_account__';
 }
 
-export function requestGoogleDriveToken(loginHint?: string | null): Promise<string> {
+export function requestGoogleDriveToken(
+  loginHint?: string | null,
+  forceRefresh = false
+): Promise<string> {
   const key = tokenCacheKey(loginHint);
+  if (forceRefresh) {
+    cachedDriveTokens.delete(key);
+  }
   const existing = pendingTokens.get(key);
   if (existing) return existing;
 
@@ -80,14 +100,17 @@ export function requestGoogleDriveToken(loginHint?: string | null): Promise<stri
   return pending;
 }
 
-async function fetchGoogleDriveToken(loginHint: string | null | undefined, cacheKey: string): Promise<string> {
+async function fetchGoogleDriveToken(
+  loginHint: string | null | undefined,
+  cacheKey: string
+): Promise<string> {
   const cached = cachedDriveTokens.get(cacheKey);
   if (cached && Date.now() < cached.expiresAt - 60_000) return cached.accessToken;
   cachedDriveTokens.delete(cacheKey);
 
   const clientId = getGoogleClientId();
   if (!clientId) {
-    throw new Error('لم يتم ضبط VITE_GOOGLE_CLIENT_ID في ملف البيئة .env.');
+    throw new Error('لم يتم ضبط VITE_GOOGLE_CLIENT_ID في متغيرات البيئة.');
   }
 
   await loadGoogleIdentityScript();
@@ -135,19 +158,49 @@ function escapeDriveQueryValue(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-// مجلد واحد معتمد لكل مسار حتى مع الرفع المتزامن
-async function findOrCreateFolder(token: string, name: string, parentId?: string | null): Promise<string> {
-  const id = await lookupOrCreateFolder(token, name, parentId);
+async function driveFetchWithRetry(
+  url: string,
+  init: RequestInit,
+  loginHint?: string | null
+): Promise<Response> {
+  let res = await fetch(url, init);
+  if (res.status === 401) {
+    const freshToken = await requestGoogleDriveToken(loginHint, true);
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${freshToken}`);
+    res = await fetch(url, { ...init, headers });
+  }
+  return res;
+}
+
+async function findOrCreateFolder(
+  token: string,
+  name: string,
+  parentId?: string | null,
+  loginHint?: string | null
+): Promise<string> {
+  const id = await lookupOrCreateFolder(token, name, parentId, loginHint);
   if (!supabase || !parentId) return id;
-  const { data, error } = await supabase.rpc('ca_claim_folder', { k: `${parentId}/${name}`, fid: id });
-  if (error) throw new Error(error.message);
-  return data as string;
+  try {
+    const { data, error } = await supabase.rpc('ca_claim_folder', {
+      k: `${parentId}/${name}`,
+      fid: id,
+    });
+    if (error) {
+      // لا نوقف الرفع إذا لم تكن RPC مفعلة بعد في قاعدة البيانات
+      return id;
+    }
+    return (data as string) || id;
+  } catch {
+    return id;
+  }
 }
 
 async function lookupOrCreateFolder(
   accessToken: string,
   folderName: string,
-  parentId?: string | null
+  parentId?: string | null,
+  loginHint?: string | null
 ): Promise<string> {
   const escapedName = escapeDriveQueryValue(folderName);
   const parentClause = parentId
@@ -157,15 +210,14 @@ async function lookupOrCreateFolder(
     `${parentClause}name = '${escapedName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
   );
 
-  const searchRes = await fetch(
+  const searchRes = await driveFetchWithRetry(
     `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&spaces=drive`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    loginHint
   );
 
   if (!searchRes.ok) {
-    throw new Error('تعذر البحث عن مجلد الأرشفة في Google Drive.');
+    throw new Error(`تعذر البحث عن مجلد الأرشفة في Google Drive (HTTP ${searchRes.status}).`);
   }
 
   const searchData = (await searchRes.json()) as { files?: Array<{ id: string }> };
@@ -173,21 +225,25 @@ async function lookupOrCreateFolder(
     return searchData.files[0].id;
   }
 
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
+  const createRes = await driveFetchWithRetry(
+    'https://www.googleapis.com/drive/v3/files',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+        ...(parentId ? { parents: [parentId] } : {}),
+      }),
     },
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder',
-      ...(parentId ? { parents: [parentId] } : {}),
-    }),
-  });
+    loginHint
+  );
 
   if (!createRes.ok) {
-    throw new Error('تعذر إنشاء مجلد الأرشفة في Google Drive.');
+    throw new Error(`تعذر إنشاء مجلد الأرشفة في Google Drive (HTTP ${createRes.status}).`);
   }
 
   const created = (await createRes.json()) as { id: string };
@@ -209,9 +265,6 @@ export type DriveLookupResult =
   | { status: 'not_found' }
   | { status: 'error'; message: string };
 
-/**
- * التحقق الصارم من تطابق الاسم والحجم وبصمة SHA-256 قبل اعتبار الملف الموجود مطابقاً.
- */
 export function verifyDriveFileMetadata(
   file: DriveFileMetadata,
   expected: { name: string; size: number; sha256?: string }
@@ -227,10 +280,6 @@ export function verifyDriveFileMetadata(
   return true;
 }
 
-/**
- * البحث عن ملف مرفوع مسبقاً عبر appProperties (jobId / sha256) مع التمييز الصريح
- * بين "غير موجود" و"تعذر التحقق" لمنع رفع نسخة مكررة عند أخطاء الشبكة أو الصلاحيات.
- */
 export async function findExistingDriveFileByJobOrHash(params: {
   token: string;
   parentFolderId: string;
@@ -238,11 +287,9 @@ export async function findExistingDriveFileByJobOrHash(params: {
   expectedSize: number;
   jobId?: string;
   sha256?: string;
+  loginHint?: string | null;
 }): Promise<DriveLookupResult> {
   try {
-    // jobId is a UUID generated for the upload and is the safest cross-folder
-    // recovery key after a retry in a later month. Hash-only lookup is scoped
-    // to the current folder to avoid reusing another company's identical file.
     let lookupClause = '';
     if (params.jobId) {
       lookupClause = `appProperties has { key='ca_job_id' and value='${escapeDriveQueryValue(params.jobId)}' }`;
@@ -255,9 +302,10 @@ export async function findExistingDriveFileByJobOrHash(params: {
     }
 
     const q = encodeURIComponent(`${lookupClause} and trashed = false`);
-    const res = await fetch(
+    const res = await driveFetchWithRetry(
       `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,size,appProperties)&spaces=drive`,
-      { headers: { Authorization: `Bearer ${params.token}` } }
+      { headers: { Authorization: `Bearer ${params.token}` } },
+      params.loginHint
     );
 
     if (!res.ok) {
@@ -307,13 +355,18 @@ export async function uploadFileToGoogleDrive(params: {
   const month = String(now.getMonth() + 1).padStart(2, '0');
 
   const archiveRootId =
-    params.rootFolderId || (await findOrCreateFolder(token, 'CENTRAL_ARCHIVE', null));
-  const companyFolderId = await findOrCreateFolder(token, params.companyCode, archiveRootId);
-  const yearFolderId = await findOrCreateFolder(token, year, companyFolderId);
-  const monthFolderId = await findOrCreateFolder(token, month, yearFolderId);
+    params.rootFolderId ||
+    (await findOrCreateFolder(token, 'CENTRAL_ARCHIVE', null, params.loginHint));
+  const companyFolderId = await findOrCreateFolder(
+    token,
+    params.companyCode,
+    archiveRootId,
+    params.loginHint
+  );
+  const yearFolderId = await findOrCreateFolder(token, year, companyFolderId, params.loginHint);
+  const monthFolderId = await findOrCreateFolder(token, month, yearFolderId, params.loginHint);
   const folderPath = `/CENTRAL_ARCHIVE/${params.companyCode}/${year}/${month}/${params.file.name}`;
 
-  // منع التكرار عند إعادة المحاولة أو انقطاع الاتصال السابق
   if (params.jobId || params.sha256) {
     const lookup = await findExistingDriveFileByJobOrHash({
       token,
@@ -322,6 +375,7 @@ export async function uploadFileToGoogleDrive(params: {
       expectedSize: params.file.size,
       jobId: params.jobId,
       sha256: params.sha256,
+      loginHint: params.loginHint,
     });
 
     if (lookup.status === 'error') {
@@ -354,17 +408,18 @@ export async function uploadFileToGoogleDrive(params: {
   );
   formData.append('file', params.file);
 
-  const uploadRes = await fetch(
+  const uploadRes = await driveFetchWithRetry(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,appProperties',
     {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
       body: formData,
-    }
+    },
+    params.loginHint
   );
 
   if (!uploadRes.ok) {
-    throw new Error('فشل رفع الملف إلى Google Drive.');
+    throw new Error(`فشل رفع الملف إلى Google Drive (HTTP ${uploadRes.status}).`);
   }
 
   const uploaded = (await uploadRes.json()) as DriveFileMetadata;
@@ -377,9 +432,10 @@ export async function uploadFileToGoogleDrive(params: {
 
 export async function downloadDriveFile(fileId: string, name: string): Promise<void> {
   const token = await requestGoogleDriveToken();
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const res = await driveFetchWithRetry(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
   if (!res.ok) throw new Error('تعذر التنزيل. سجّل الدخول بحساب Google الذي رفع الملف.');
   const url = URL.createObjectURL(await res.blob());
   const link = document.createElement('a');
